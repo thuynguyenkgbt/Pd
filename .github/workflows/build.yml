@@ -71,6 +71,7 @@ jobs:
               implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
               implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
               implementation("com.google.mlkit:text-recognition-korean:16.0.1")
+              implementation("com.google.mlkit:translate:17.0.3")
               implementation("com.google.mlkit:language-id:17.0.6")
           }
           EOF
@@ -114,6 +115,7 @@ jobs:
           import android.content.Intent
           import android.graphics.Color
           import android.graphics.PixelFormat
+          import android.graphics.Typeface
           import android.media.projection.MediaProjectionManager
           import android.net.Uri
           import android.os.Build
@@ -127,13 +129,16 @@ jobs:
           import android.widget.AdapterView
           import android.widget.ArrayAdapter
           import android.widget.Button
-          import android.widget.EditText
           import android.widget.LinearLayout
           import android.widget.ScrollView
           import android.widget.SeekBar
           import android.widget.Spinner
           import android.widget.TextView
           import android.widget.Toast
+          import com.google.mlkit.nl.languageid.LanguageIdentification
+          import com.google.mlkit.nl.translate.TranslateLanguage
+          import com.google.mlkit.nl.translate.Translation
+          import com.google.mlkit.nl.translate.TranslatorOptions
 
           class MainActivity : Activity() {
               companion object {
@@ -146,7 +151,6 @@ jobs:
 
               private lateinit var sp: android.content.SharedPreferences
               private lateinit var status: TextView
-              private lateinit var keyInput: EditText
 
               private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
               private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
@@ -201,6 +205,7 @@ jobs:
                   root.addView(sb)
               }
 
+              // Nút chọn dạng chip (giống ảnh)
               private fun chipGroup(root: LinearLayout, title: String, options: Array<String>, key: String, def: Int, onChange: ((Int) -> Unit)? = null) {
                   root.addView(label(title))
                   val row = LinearLayout(this)
@@ -261,16 +266,7 @@ jobs:
                   root.addView(spinner(arrayOf("Chữ Latin (Anh, Pháp, Đức...)", "Chữ Trung", "Chữ Nhật", "Chữ Hàn"), "script"))
                   root.addView(label("Dịch sang"))
                   root.addView(spinner(NAMES, "tgt"))
-                  root.addView(label("Gemini API Key (lấy miễn phí tại aistudio.google.com/apikey)"))
-                  keyInput = EditText(this)
-                  keyInput.hint = "AIza..."
-                  keyInput.setText(sp.getString("gemini_key", ""))
-                  keyInput.setTextColor(Color.WHITE)
-                  keyInput.setHintTextColor(Color.GRAY)
-                  keyInput.setOnFocusChangeListener { _, hasFocus ->
-                      if (!hasFocus) sp.edit().putString("gemini_key", keyInput.text.toString().trim()).apply()
-                  }
-                  root.addView(keyInput)
+                  root.addView(btn("Tải gói dịch (cần mạng, lần đầu)") { downloadModels() })
                   root.addView(label("Bước 3: Chọn vùng chứa phụ đề"))
                   seek(root, "Vùng quét bắt đầu từ (% chiều cao màn hình)", "top", 40, 95, 78)
                   seek(root, "Chiều cao vùng quét (%)", "hgt", 5, 40, 18)
@@ -279,12 +275,15 @@ jobs:
                   root.addView(label("Vị trí bản dịch"))
                   root.addView(spinner(arrayOf("Ngay trên vùng quét", "Đầu màn hình"), "pos"))
 
+                  // ====== PHẦN THÊM MỚI: HIỂN THỊ PHỤ ĐỀ ======
                   root.addView(label("Hiển thị phụ đề"))
+
                   chipGroup(root, "Font chữ", arrayOf("Mặc định", "Không chân", "Có chân", "Đậm"), "font", 0)
                   chipGroup(root, "Màu chữ", arrayOf("Trắng", "Vàng", "Xanh nhạt"), "color", 0)
                   chipGroup(root, "Viền chữ đen", arrayOf("Bật", "Tắt"), "stroke", 0)
                   chipGroup(root, "Nền sau chữ", arrayOf("Bật", "Tắt"), "bg", 0)
 
+                  // Độ đậm nền: 0..100, mặc định 78
                   val bgAlphaTv = label("")
                   val bgAlphaSb = SeekBar(this)
                   bgAlphaSb.max = 100
@@ -304,6 +303,7 @@ jobs:
 
                   chipGroup(root, "Màu nền", arrayOf("Đen", "Xám"), "bgColor", 0)
 
+                  // Nền mờ kính: giữ nguyên text như ảnh, không bật (đã tắt)
                   val glassNote = TextView(this)
                   glassNote.text = "Nền mờ kính: chưa có trên điện thoại (bản 14 làm nhòe cả màn hình nên đã tắt)"
                   glassNote.setTextColor(Color.GRAY)
@@ -311,6 +311,7 @@ jobs:
                   sp.edit().putInt("glass", 0).apply()
 
                   chipGroup(root, "Song ngữ (câu gốc nhỏ phía trên bản dịch)", arrayOf("Bật", "Tắt"), "bilingual", 1)
+                  // ====== HẾT PHẦN THÊM MỚI ======
 
                   root.addView(label("Bước 4: Bắt đầu"))
                   root.addView(btn("▶ Bắt đầu dịch") { start() })
@@ -341,6 +342,57 @@ jobs:
               override fun onResume() {
                   super.onResume()
                   status.text = if (Settings.canDrawOverlays(this)) "✓ Đã có quyền hiển thị" else "✗ Chưa cấp quyền hiển thị trên ứng dụng khác"
+              }
+
+              private fun downloadModels() {
+                  val tg = CODES[sp.getInt("tgt", 0)]
+                  val script = sp.getInt("script", 0)
+                  if (script != 0) {
+                      val srcTag = when (script) {
+                          1 -> "zh"
+                          2 -> "ja"
+                          3 -> "ko"
+                          else -> "en"
+                      }
+                      val src = TranslateLanguage.fromLanguageTag(srcTag)
+                      if (src == null) {
+                          toast("Ngôn ngữ nguồn không được hỗ trợ")
+                          return
+                      }
+                      if (srcTag == tg) {
+                          toast("Ngôn ngữ nguồn và đích trùng nhau")
+                          return
+                      }
+                      toast("Đang tải gói dịch $srcTag → $tg...")
+                      val tr = Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(tg).build())
+                      tr.downloadModelIfNeeded()
+                          .addOnSuccessListener { toast("Đã tải xong gói dịch $srcTag → $tg") }
+                          .addOnFailureListener { toast("Tải thất bại, hãy kiểm tra mạng") }
+                      return
+                  }
+                  toast("Đang nhận dạng ngôn ngữ Latin để tải gói phù hợp...")
+                  LanguageIdentification.getClient()
+                      .identifyLanguage("Hello, this is a sample subtitle text to detect language.")
+                      .addOnSuccessListener { c ->
+                          val detected = if (c == "und") "en" else c
+                          val src = TranslateLanguage.fromLanguageTag(detected)
+                          if (src == null) {
+                              toast("Không hỗ trợ ngôn ngữ $detected")
+                              return@addOnSuccessListener
+                          }
+                          if (detected == tg) {
+                              toast("Ngôn ngữ nguồn và đích trùng nhau")
+                              return@addOnSuccessListener
+                          }
+                          toast("Ngôn ngữ nhận dạng: $detected. Đang tải gói $detected → $tg...")
+                          val tr = Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(tg).build())
+                          tr.downloadModelIfNeeded()
+                              .addOnSuccessListener { toast("Đã tải xong gói dịch $detected → $tg") }
+                              .addOnFailureListener { toast("Tải thất bại, hãy kiểm tra mạng") }
+                      }
+                      .addOnFailureListener {
+                          toast("Không nhận dạng được ngôn ngữ, thử lại sau")
+                      }
               }
 
               private fun previewBox() {
@@ -375,11 +427,6 @@ jobs:
               private fun start() {
                   if (!Settings.canDrawOverlays(this)) {
                       toast("Hãy cấp quyền hiển thị trên ứng dụng khác trước")
-                      return
-                  }
-                  sp.edit().putString("gemini_key", keyInput.text.toString().trim()).apply()
-                  if (sp.getString("gemini_key", "").isNullOrEmpty()) {
-                      toast("Hãy nhập Gemini API Key trước")
                       return
                   }
                   val m = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -433,6 +480,10 @@ jobs:
           import android.view.WindowManager
           import android.widget.TextView
           import com.google.mlkit.nl.languageid.LanguageIdentification
+          import com.google.mlkit.nl.translate.TranslateLanguage
+          import com.google.mlkit.nl.translate.Translation
+          import com.google.mlkit.nl.translate.Translator
+          import com.google.mlkit.nl.translate.TranslatorOptions
           import com.google.mlkit.vision.common.InputImage
           import com.google.mlkit.vision.text.TextRecognition
           import com.google.mlkit.vision.text.TextRecognizer
@@ -440,13 +491,6 @@ jobs:
           import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
           import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
           import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-          import org.json.JSONArray
-          import org.json.JSONObject
-          import java.io.BufferedReader
-          import java.io.InputStreamReader
-          import java.io.OutputStreamWriter
-          import java.net.HttpURLConnection
-          import java.net.URL
 
           class CaptureService : Service() {
               private val h = Handler(Looper.getMainLooper())
@@ -457,6 +501,7 @@ jobs:
               private var ov: TextView? = null
               private var floatBtn: TextView? = null
               private lateinit var wm: WindowManager
+              private val translators = HashMap<String, Translator>()
               private var w = 0
               private var hh = 0
               private var dpi = 0
@@ -472,6 +517,7 @@ jobs:
               private var running = false
               private var floatingOn = true
 
+              // Style phụ đề
               private var fontIdx = 0
               private var colorIdx = 0
               private var strokeOn = true
@@ -479,10 +525,6 @@ jobs:
               private var bgAlpha = 78
               private var bgColorIdx = 0
               private var bilingual = false
-
-              private var geminiKey = ""
-              private val geminiModel = "gemini-2.0-flash"
-              private val geminiUrl = "https://generativelanguage.googleapis.com/v1beta/models/$geminiModel:generateContent"
 
               override fun onBind(i: Intent?): IBinder? = null
 
@@ -561,8 +603,6 @@ jobs:
                   bgAlpha = sp.getInt("bgAlpha", 78)
                   bgColorIdx = sp.getInt("bgColor", 0)
                   bilingual = sp.getInt("bilingual", 1) == 0
-                  geminiKey = sp.getString("gemini_key", "") ?: ""
-
                   rec = when (script) {
                       1 -> TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
                       2 -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
@@ -591,12 +631,14 @@ jobs:
               }
 
               private fun applyStyle(t: TextView) {
+                  // Font
                   t.typeface = when (fontIdx) {
                       1 -> Typeface.SANS_SERIF
                       2 -> Typeface.SERIF
                       3 -> Typeface.DEFAULT_BOLD
                       else -> Typeface.DEFAULT
                   }
+                  // Màu chữ
                   t.setTextColor(
                       when (colorIdx) {
                           1 -> Color.YELLOW
@@ -604,11 +646,13 @@ jobs:
                           else -> Color.WHITE
                       }
                   )
+                  // Viền chữ đen (shadow)
                   if (strokeOn) {
                       t.setShadowLayer(3f, 0f, 0f, Color.BLACK)
                   } else {
                       t.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
                   }
+                  // Nền sau chữ
                   if (bgOn) {
                       val alpha = (bgAlpha * 255 / 100)
                       val base = if (bgColorIdx == 1) Color.GRAY else Color.BLACK
@@ -837,107 +881,46 @@ jobs:
                       else -> ""
                   }
                   if (fixed.isNotEmpty()) {
-                      translateWithGemini(t, fixed)
+                      doTr(t, fixed)
                   } else {
                       LanguageIdentification.getClient().identifyLanguage(t)
-                          .addOnSuccessListener { c -> translateWithGemini(t, if (c == "und") "en" else c) }
-                          .addOnFailureListener { translateWithGemini(t, "en") }
+                          .addOnSuccessListener { c -> doTr(t, if (c == "und") "en" else c) }
+                          .addOnFailureListener { doTr(t, "en") }
                   }
               }
 
-              private fun translateWithGemini(text: String, sourceCode: String) {
-                  if (geminiKey.isEmpty()) {
-                      show("(Chưa có Gemini API Key, hãy nhập trong Cài đặt)")
+              private fun doTr(t: String, code: String) {
+                  val src = TranslateLanguage.fromLanguageTag(code)
+                  if (src == null) {
                       busy = false
                       return
                   }
-                  if (sourceCode == tgt) {
-                      show(text)
+                  if (src == tgt) {
+                      show(if (bilingual) t else t)
                       busy = false
                       return
                   }
-                  val targetName = MainActivity.NAMES[MainActivity.CODES.indexOf(tgt).coerceAtLeast(0)]
-                  val prompt = "Translate the following subtitle text from ${langName(sourceCode)} to $targetName. " +
-                          "Only output the translation, no explanation, no quotes, no extra text.\n\n$text"
-
-                  Thread {
-                      try {
-                          val url = URL("$geminiUrl?key=$geminiKey")
-                          val conn = url.openConnection() as HttpURLConnection
-                          conn.requestMethod = "POST"
-                          conn.setRequestProperty("Content-Type", "application/json")
-                          conn.doOutput = true
-                          conn.connectTimeout = 15000
-                          conn.readTimeout = 30000
-
-                          val body = JSONObject().apply {
-                              put("contents", JSONArray().apply {
-                                  put(JSONObject().apply {
-                                      put("parts", JSONArray().apply {
-                                          put(JSONObject().apply { put("text", prompt) })
-                                      })
-                                  })
-                              })
-                          }.toString()
-
-                          OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(body) }
-
-                          val code = conn.responseCode
-                          val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                          val resp = BufferedReader(InputStreamReader(stream, "UTF-8")).use { it.readText() }
-                          conn.disconnect()
-
-                          if (code !in 200..299) {
-                              h.post {
-                                  show("(Gemini lỗi $code)")
+                  val key = src + ">" + tgt
+                  val tr = translators.getOrPut(key) {
+                      Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(tgt).build())
+                  }
+                  tr.downloadModelIfNeeded()
+                      .addOnSuccessListener {
+                          tr.translate(t)
+                              .addOnSuccessListener { o ->
+                                  if (bilingual) {
+                                      show(t + "\n" + o)
+                                  } else {
+                                      show(o)
+                                  }
                                   busy = false
                               }
-                              return@Thread
-                          }
-
-                          val json = JSONObject(resp)
-                          val translated = json
-                              .getJSONArray("candidates")
-                              .getJSONObject(0)
-                              .getJSONObject("content")
-                              .getJSONArray("parts")
-                              .getJSONObject(0)
-                              .getString("text")
-                              .trim()
-
-                          h.post {
-                              if (bilingual) show("$text\n$translated") else show(translated)
-                              busy = false
-                          }
-                      } catch (e: Exception) {
-                          h.post {
-                              show("(Lỗi dịch: ${e.message?.take(30) ?: "network"})")
-                              busy = false
-                          }
+                              .addOnFailureListener { busy = false }
                       }
-                  }.start()
-              }
-
-              private fun langName(code: String): String {
-                  return when (code) {
-                      "vi" -> "Vietnamese"
-                      "en" -> "English"
-                      "zh" -> "Chinese"
-                      "ja" -> "Japanese"
-                      "ko" -> "Korean"
-                      "th" -> "Thai"
-                      "id" -> "Indonesian"
-                      "fr" -> "French"
-                      "de" -> "German"
-                      "es" -> "Spanish"
-                      "ru" -> "Russian"
-                      "pt" -> "Portuguese"
-                      "it" -> "Italian"
-                      "ar" -> "Arabic"
-                      "hi" -> "Hindi"
-                      "tr" -> "Turkish"
-                      else -> "English"
-                  }
+                      .addOnFailureListener {
+                          show("(Chưa tải được gói dịch, hãy bật mạng)")
+                          busy = false
+                      }
               }
 
               private fun show(s: String) {
@@ -966,6 +949,7 @@ jobs:
                   ir?.close()
                   mp?.stop()
                   rec?.close()
+                  for (t in translators.values) t.close()
                   super.onDestroy()
               }
           }
