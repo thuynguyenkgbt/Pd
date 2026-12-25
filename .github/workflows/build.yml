@@ -1,0 +1,990 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+      - name: Accept Android licenses
+        run: yes | sdkmanager --licenses || true
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+      - name: Tao du an Android
+        run: |
+          mkdir -p src/main/java/com/dichpd
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "dichphude"
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2"
+              id("org.jetbrains.kotlin.android") version "1.9.24"
+          }
+
+          android {
+              namespace = "com.dichpd"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.dichpd.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("com.google.mlkit:text-recognition:16.0.1")
+              implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+              implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
+              implementation("com.google.mlkit:text-recognition-korean:16.0.1")
+              implementation("com.google.mlkit:language-id:17.0.6")
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          kotlin.code.style=official
+          EOF
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:label="Dịch Phụ Đề"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".CaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          EOF
+          cat > src/main/java/com/dichpd/MainActivity.kt <<'EOF'
+          package com.dichpd
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.AdapterView
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.Spinner
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              companion object {
+                  val NAMES = arrayOf("Tiếng Việt", "English", "中文", "日本語", "한국어", "ไทย", "Indonesia", "Français", "Deutsch", "Español", "Русский", "Português", "Italiano", "العربية", "हिन्दी", "Türkçe")
+                  val CODES = arrayOf("vi", "en", "zh", "ja", "ko", "th", "id", "fr", "de", "es", "ru", "pt", "it", "ar", "hi", "tr")
+                  const val ACTION_TOGGLE = "TOGGLE_FLOAT"
+                  const val ACTION_SHOW_FLOAT = "SHOW_FLOAT"
+                  const val ACTION_HIDE_FLOAT = "HIDE_FLOAT"
+              }
+
+              private lateinit var sp: android.content.SharedPreferences
+              private lateinit var status: TextView
+              private lateinit var keyInput: EditText
+
+              private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
+              private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+
+              private fun btn(t: String, f: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = t
+                  b.isAllCaps = false
+                  b.setOnClickListener { f() }
+                  return b
+              }
+
+              private fun label(t: String): TextView {
+                  val v = TextView(this)
+                  v.text = t
+                  v.setTextColor(Color.WHITE)
+                  v.setPadding(0, dp(12), 0, dp(2))
+                  return v
+              }
+
+              private fun spinner(items: Array<String>, key: String): Spinner {
+                  val s = Spinner(this)
+                  s.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, items)
+                  s.setSelection(sp.getInt(key, 0))
+                  s.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(p: AdapterView<*>?, v: View?, i: Int, id: Long) {
+                          sp.edit().putInt(key, i).apply()
+                      }
+
+                      override fun onNothingSelected(p: AdapterView<*>?) {}
+                  }
+                  return s
+              }
+
+              private fun seek(root: LinearLayout, text: String, key: String, min: Int, max: Int, def: Int) {
+                  val tv = label("")
+                  val sb = SeekBar(this)
+                  sb.max = max - min
+                  val cur = sp.getInt(key, def)
+                  sb.progress = cur - min
+                  tv.text = text + ": " + cur
+                  sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                          sp.edit().putInt(key, p + min).apply()
+                          tv.text = text + ": " + (p + min)
+                      }
+
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  root.addView(tv)
+                  root.addView(sb)
+              }
+
+              private fun chipGroup(root: LinearLayout, title: String, options: Array<String>, key: String, def: Int, onChange: ((Int) -> Unit)? = null) {
+                  root.addView(label(title))
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  val cur = sp.getInt(key, def)
+                  val btns = ArrayList<Button>()
+                  for (i in options.indices) {
+                      val b = Button(this)
+                      b.text = options[i]
+                      b.isAllCaps = false
+                      b.setPadding(dp(10), dp(6), dp(10), dp(6))
+                      val selected = i == cur
+                      b.setBackgroundColor(if (selected) Color.parseColor("#1976D2") else Color.parseColor("#ECEFF1"))
+                      b.setTextColor(if (selected) Color.WHITE else Color.BLACK)
+                      b.setOnClickListener {
+                          sp.edit().putInt(key, i).apply()
+                          for (j in btns.indices) {
+                              val sb = btns[j]
+                              val sel = j == i
+                              sb.setBackgroundColor(if (sel) Color.parseColor("#1976D2") else Color.parseColor("#ECEFF1"))
+                              sb.setTextColor(if (sel) Color.WHITE else Color.BLACK)
+                          }
+                          onChange?.invoke(i)
+                      }
+                      btns.add(b)
+                      row.addView(b)
+                  }
+                  root.addView(row)
+              }
+
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  sp = getSharedPreferences("d", 0)
+                  val sc = ScrollView(this)
+                  sc.setBackgroundColor(Color.parseColor("#0A0F14"))
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(dp(16), dp(40), dp(16), dp(24))
+                  sc.addView(root)
+
+                  val title = TextView(this)
+                  title.text = "🌐 Dịch phụ đề trên màn hình"
+                  title.textSize = 22f
+                  title.setTextColor(Color.WHITE)
+                  root.addView(title)
+                  val info = TextView(this)
+                  info.text = "App đọc chữ phụ đề hiện trên màn hình (của bất kỳ ứng dụng nào) và hiện bản dịch nổi lên trên. Hoạt động với phụ đề có sẵn trong hình (chữ cứng) và phụ đề do trình phát vẽ lên."
+                  info.setTextColor(Color.GRAY)
+                  root.addView(info)
+                  status = label("")
+                  root.addView(status)
+
+                  root.addView(label("Bước 1: Quyền hiển thị trên ứng dụng khác"))
+                  root.addView(btn("Cấp quyền hiển thị") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName)))
+                  })
+                  root.addView(label("Bước 2: Chữ phụ đề trên video là"))
+                  root.addView(spinner(arrayOf("Chữ Latin (Anh, Pháp, Đức...)", "Chữ Trung", "Chữ Nhật", "Chữ Hàn"), "script"))
+                  root.addView(label("Dịch sang"))
+                  root.addView(spinner(NAMES, "tgt"))
+                  root.addView(label("Gemini API Key (lấy miễn phí tại aistudio.google.com/apikey)"))
+                  keyInput = EditText(this)
+                  keyInput.hint = "AIza..."
+                  keyInput.setText(sp.getString("gemini_key", ""))
+                  keyInput.setTextColor(Color.WHITE)
+                  keyInput.setHintTextColor(Color.GRAY)
+                  keyInput.setOnFocusChangeListener { _, hasFocus ->
+                      if (!hasFocus) sp.edit().putString("gemini_key", keyInput.text.toString().trim()).apply()
+                  }
+                  root.addView(keyInput)
+                  root.addView(label("Bước 3: Chọn vùng chứa phụ đề"))
+                  seek(root, "Vùng quét bắt đầu từ (% chiều cao màn hình)", "top", 40, 95, 78)
+                  seek(root, "Chiều cao vùng quét (%)", "hgt", 5, 40, 18)
+                  seek(root, "Cỡ chữ bản dịch", "sz", 12, 36, 20)
+                  root.addView(btn("Xem vùng quét (5 giây)") { previewBox() })
+                  root.addView(label("Vị trí bản dịch"))
+                  root.addView(spinner(arrayOf("Ngay trên vùng quét", "Đầu màn hình"), "pos"))
+
+                  root.addView(label("Hiển thị phụ đề"))
+                  chipGroup(root, "Font chữ", arrayOf("Mặc định", "Không chân", "Có chân", "Đậm"), "font", 0)
+                  chipGroup(root, "Màu chữ", arrayOf("Trắng", "Vàng", "Xanh nhạt"), "color", 0)
+                  chipGroup(root, "Viền chữ đen", arrayOf("Bật", "Tắt"), "stroke", 0)
+                  chipGroup(root, "Nền sau chữ", arrayOf("Bật", "Tắt"), "bg", 0)
+
+                  val bgAlphaTv = label("")
+                  val bgAlphaSb = SeekBar(this)
+                  bgAlphaSb.max = 100
+                  val curAlpha = sp.getInt("bgAlpha", 78)
+                  bgAlphaSb.progress = curAlpha
+                  bgAlphaTv.text = "Độ đậm nền: $curAlpha %"
+                  bgAlphaSb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                          sp.edit().putInt("bgAlpha", p).apply()
+                          bgAlphaTv.text = "Độ đậm nền: $p %"
+                      }
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  root.addView(bgAlphaTv)
+                  root.addView(bgAlphaSb)
+
+                  chipGroup(root, "Màu nền", arrayOf("Đen", "Xám"), "bgColor", 0)
+
+                  val glassNote = TextView(this)
+                  glassNote.text = "Nền mờ kính: chưa có trên điện thoại (bản 14 làm nhòe cả màn hình nên đã tắt)"
+                  glassNote.setTextColor(Color.GRAY)
+                  root.addView(glassNote)
+                  sp.edit().putInt("glass", 0).apply()
+
+                  chipGroup(root, "Song ngữ (câu gốc nhỏ phía trên bản dịch)", arrayOf("Bật", "Tắt"), "bilingual", 1)
+
+                  root.addView(label("Bước 4: Bắt đầu"))
+                  root.addView(btn("▶ Bắt đầu dịch") { start() })
+                  root.addView(btn("■ Dừng") {
+                      val i = Intent(this, CaptureService::class.java)
+                      i.action = "STOP"
+                      startService(i)
+                      toast("Đã dừng")
+                  })
+                  root.addView(btn("Hiện nút Bật/Tắt nổi") {
+                      if (!Settings.canDrawOverlays(this)) {
+                          toast("Hãy cấp quyền hiển thị trước")
+                          return@btn
+                      }
+                      val i = Intent(this, CaptureService::class.java)
+                      i.action = ACTION_SHOW_FLOAT
+                      startService(i)
+                      moveTaskToBack(true)
+                  })
+                  val note = TextView(this)
+                  note.text = "\nLưu ý: bản dịch nằm NGOÀI vùng quét để app không đọc lại chính nó, nên hãy chọn vùng quét vừa khít dòng phụ đề gốc. Video bị chặn quay màn hình (một số ứng dụng có bản quyền) sẽ không đọc được."
+                  note.setTextColor(Color.GRAY)
+                  root.addView(note)
+                  setContentView(sc)
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 3)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  status.text = if (Settings.canDrawOverlays(this)) "✓ Đã có quyền hiển thị" else "✗ Chưa cấp quyền hiển thị trên ứng dụng khác"
+              }
+
+              private fun previewBox() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      toast("Hãy cấp quyền hiển thị trước")
+                      return
+                  }
+                  val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  val dm = resources.displayMetrics
+                  val y0 = (dm.heightPixels * sp.getInt("top", 78) / 100f).toInt()
+                  val hs = (dm.heightPixels * sp.getInt("hgt", 18) / 100f).toInt()
+                  val v = View(this)
+                  v.setBackgroundColor(0x66FF0000)
+                  val lp = WindowManager.LayoutParams(
+                      dm.widthPixels, hs,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.y = y0
+                  wm.addView(v, lp)
+                  Handler(Looper.getMainLooper()).postDelayed({
+                      try {
+                          wm.removeView(v)
+                      } catch (e: Exception) {
+                      }
+                  }, 5000)
+                  moveTaskToBack(true)
+              }
+
+              private fun start() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      toast("Hãy cấp quyền hiển thị trên ứng dụng khác trước")
+                      return
+                  }
+                  sp.edit().putString("gemini_key", keyInput.text.toString().trim()).apply()
+                  if (sp.getString("gemini_key", "").isNullOrEmpty()) {
+                      toast("Hãy nhập Gemini API Key trước")
+                      return
+                  }
+                  val m = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(m.createScreenCaptureIntent(), 2)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(rq: Int, rs: Int, d: Intent?) {
+                  super.onActivityResult(rq, rs, d)
+                  if (rq == 2 && rs == RESULT_OK && d != null) {
+                      val i = Intent(this, CaptureService::class.java)
+                      i.putExtra("code", rs)
+                      i.putExtra("data", d)
+                      startForegroundService(i)
+                      toast("Đã bắt đầu. Mở video của bạn để xem bản dịch.")
+                      moveTaskToBack(true)
+                  }
+              }
+          }
+          EOF
+          cat > src/main/java/com/dichpd/CaptureService.kt <<'EOF'
+          package com.dichpd
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.Icon
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.util.DisplayMetrics
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.TextView
+          import com.google.mlkit.nl.languageid.LanguageIdentification
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.TextRecognizer
+          import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+          import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+          import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import java.io.OutputStreamWriter
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          class CaptureService : Service() {
+              private val h = Handler(Looper.getMainLooper())
+              private var mp: MediaProjection? = null
+              private var vd: VirtualDisplay? = null
+              private var ir: ImageReader? = null
+              private var rec: TextRecognizer? = null
+              private var ov: TextView? = null
+              private var floatBtn: TextView? = null
+              private lateinit var wm: WindowManager
+              private var w = 0
+              private var hh = 0
+              private var dpi = 0
+              private var top = 78
+              private var hgt = 18
+              private var sz = 20
+              private var pos = 0
+              private var script = 0
+              private var tgt = "vi"
+              private var last = ""
+              private var empty = 0
+              private var busy = false
+              private var running = false
+              private var floatingOn = true
+
+              private var fontIdx = 0
+              private var colorIdx = 0
+              private var strokeOn = true
+              private var bgOn = true
+              private var bgAlpha = 78
+              private var bgColorIdx = 0
+              private var bilingual = false
+
+              private var geminiKey = ""
+              private val geminiModel = "gemini-2.0-flash"
+              private val geminiUrl = "https://generativelanguage.googleapis.com/v1beta/models/$geminiModel:generateContent"
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              private fun fg() {
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(NotificationChannel("cap", "Dịch phụ đề", NotificationManager.IMPORTANCE_LOW))
+                  val si = Intent(this, CaptureService::class.java)
+                  si.action = "STOP"
+                  val pi = PendingIntent.getService(this, 0, si, PendingIntent.FLAG_IMMUTABLE)
+                  val act = Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Dừng", pi).build()
+                  val n = Notification.Builder(this, "cap")
+                      .setContentTitle("Đang dịch phụ đề")
+                      .setContentText("Bấm Dừng để tắt")
+                      .setSmallIcon(android.R.drawable.ic_dialog_info)
+                      .addAction(act)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } else {
+                      startForeground(1, n)
+                  }
+              }
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (i == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (i.action == "STOP") {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (i.action == MainActivity.ACTION_SHOW_FLOAT) {
+                      fg()
+                      wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                      measure()
+                      makeFloatBtn()
+                      return START_NOT_STICKY
+                  }
+                  if (i.action == MainActivity.ACTION_HIDE_FLOAT) {
+                      removeFloatBtn()
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (i.action == MainActivity.ACTION_TOGGLE) {
+                      toggleFloat()
+                      return START_NOT_STICKY
+                  }
+                  fg()
+                  val code = i.getIntExtra("code", 0)
+                  @Suppress("DEPRECATION")
+                  val data = i.getParcelableExtra<Intent>("data")
+                  if (data == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val p = mpm.getMediaProjection(code, data)
+                  mp = p
+                  p.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          stopSelf()
+                      }
+                  }, h)
+                  val sp = getSharedPreferences("d", 0)
+                  top = sp.getInt("top", 78)
+                  hgt = sp.getInt("hgt", 18)
+                  sz = sp.getInt("sz", 20)
+                  pos = sp.getInt("pos", 0)
+                  script = sp.getInt("script", 0)
+                  tgt = MainActivity.CODES[sp.getInt("tgt", 0)]
+                  fontIdx = sp.getInt("font", 0)
+                  colorIdx = sp.getInt("color", 0)
+                  strokeOn = sp.getInt("stroke", 0) == 0
+                  bgOn = sp.getInt("bg", 0) == 0
+                  bgAlpha = sp.getInt("bgAlpha", 78)
+                  bgColorIdx = sp.getInt("bgColor", 0)
+                  bilingual = sp.getInt("bilingual", 1) == 0
+                  geminiKey = sp.getString("gemini_key", "") ?: ""
+
+                  rec = when (script) {
+                      1 -> TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+                      2 -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+                      3 -> TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
+                      else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                  }
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  measure()
+                  val reader = ImageReader.newInstance(w, hh, PixelFormat.RGBA_8888, 2)
+                  ir = reader
+                  vd = p.createVirtualDisplay("cap", w, hh, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.surface, null, null)
+                  makeOverlay()
+                  makeFloatBtn()
+                  running = true
+                  h.postDelayed(tick, 1000)
+                  return START_NOT_STICKY
+              }
+
+              private fun measure() {
+                  val dm = DisplayMetrics()
+                  @Suppress("DEPRECATION")
+                  wm.defaultDisplay.getRealMetrics(dm)
+                  w = dm.widthPixels
+                  hh = dm.heightPixels
+                  dpi = dm.densityDpi
+              }
+
+              private fun applyStyle(t: TextView) {
+                  t.typeface = when (fontIdx) {
+                      1 -> Typeface.SANS_SERIF
+                      2 -> Typeface.SERIF
+                      3 -> Typeface.DEFAULT_BOLD
+                      else -> Typeface.DEFAULT
+                  }
+                  t.setTextColor(
+                      when (colorIdx) {
+                          1 -> Color.YELLOW
+                          2 -> Color.parseColor("#B3E5FC")
+                          else -> Color.WHITE
+                      }
+                  )
+                  if (strokeOn) {
+                      t.setShadowLayer(3f, 0f, 0f, Color.BLACK)
+                  } else {
+                      t.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                  }
+                  if (bgOn) {
+                      val alpha = (bgAlpha * 255 / 100)
+                      val base = if (bgColorIdx == 1) Color.GRAY else Color.BLACK
+                      val color = Color.argb(alpha, Color.red(base), Color.green(base), Color.blue(base))
+                      t.setBackgroundColor(color)
+                  } else {
+                      t.setBackgroundColor(Color.TRANSPARENT)
+                  }
+                  t.setPadding(24, 10, 24, 10)
+                  t.gravity = Gravity.CENTER
+                  t.maxLines = 6
+              }
+
+              private fun makeOverlay() {
+                  val t = TextView(this)
+                  t.textSize = sz.toFloat()
+                  applyStyle(t)
+                  t.visibility = View.GONE
+                  ov = t
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  place(lp)
+                  wm.addView(t, lp)
+              }
+
+              private fun place(lp: WindowManager.LayoutParams) {
+                  val y0 = (hh * top / 100f).toInt()
+                  if (pos == 0) {
+                      lp.gravity = Gravity.BOTTOM
+                      lp.y = hh - y0
+                  } else {
+                      lp.gravity = Gravity.TOP
+                      lp.y = 40
+                  }
+              }
+
+              private fun makeFloatBtn() {
+                  if (floatBtn != null) return
+                  val sp = getSharedPreferences("d", 0)
+                  val b = TextView(this)
+                  b.text = "A\n文"
+                  b.setTextColor(Color.WHITE)
+                  b.textSize = 13f
+                  b.gravity = Gravity.CENTER
+                  b.setLineSpacing(0f, 0.9f)
+                  b.setPadding(12, 8, 12, 8)
+                  val bg = GradientDrawable()
+                  bg.shape = GradientDrawable.OVAL
+                  bg.setColor(0xCC1976D2.toInt())
+                  bg.setStroke(3, Color.WHITE)
+                  b.background = bg
+                  floatBtn = b
+                  val size = (56 * resources.displayMetrics.density).toInt()
+                  val lp = WindowManager.LayoutParams(
+                      size, size,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = sp.getInt("fx", 8)
+                  lp.y = sp.getInt("fy", (hh * 0.35f).toInt())
+                  var downX = 0f
+                  var downY = 0f
+                  var downT = 0L
+                  var startX = 0
+                  var startY = 0
+                  var moved = false
+                  b.setOnTouchListener { v, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = e.rawX
+                              downY = e.rawY
+                              downT = System.currentTimeMillis()
+                              startX = lp.x
+                              startY = lp.y
+                              moved = false
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = e.rawX - downX
+                              val dy = e.rawY - downY
+                              if (Math.abs(dx) > 10 || Math.abs(dy) > 10) moved = true
+                              if (moved) {
+                                  lp.x = (startX + dx).toInt().coerceIn(0, w - size)
+                                  lp.y = (startY + dy).toInt().coerceIn(0, hh - size)
+                                  wm.updateViewLayout(v, lp)
+                              }
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (moved) {
+                                  sp.edit().putInt("fx", lp.x).putInt("fy", lp.y).apply()
+                              } else if (System.currentTimeMillis() - downT < 600) {
+                                  val to = Intent(this@CaptureService, CaptureService::class.java)
+                                  to.action = MainActivity.ACTION_TOGGLE
+                                  startService(to)
+                              }
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+                  wm.addView(b, lp)
+                  applyFloatState()
+              }
+
+              private fun removeFloatBtn() {
+                  try {
+                      floatBtn?.let { wm.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  floatBtn = null
+              }
+
+              private fun toggleFloat() {
+                  floatingOn = !floatingOn
+                  applyFloatState()
+              }
+
+              private fun applyFloatState() {
+                  val b = floatBtn ?: return
+                  val bg = GradientDrawable()
+                  bg.shape = GradientDrawable.OVAL
+                  if (floatingOn) {
+                      bg.setColor(0xCC1976D2.toInt())
+                      bg.setStroke(3, Color.WHITE)
+                      b.text = "A\n文"
+                      b.alpha = 1f
+                  } else {
+                      bg.setColor(0x88666666.toInt())
+                      bg.setStroke(3, Color.LTGRAY)
+                      b.text = "A\n文"
+                      b.alpha = 0.55f
+                  }
+                  b.background = bg
+                  if (!floatingOn) {
+                      show("")
+                      last = ""
+                  }
+              }
+
+              private fun ensureSize() {
+                  val ow = w
+                  val oh = hh
+                  measure()
+                  if (ow == w && oh == hh) return
+                  val reader = ImageReader.newInstance(w, hh, PixelFormat.RGBA_8888, 2)
+                  vd?.resize(w, hh, dpi)
+                  vd?.surface = reader.surface
+                  ir?.close()
+                  ir = reader
+                  val t = ov ?: return
+                  val lp = t.layoutParams as WindowManager.LayoutParams
+                  place(lp)
+                  wm.updateViewLayout(t, lp)
+              }
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      if (floatingOn) {
+                          try {
+                              grab()
+                          } catch (e: Exception) {
+                              busy = false
+                          }
+                      }
+                      h.postDelayed(this, 900)
+                  }
+              }
+
+              private fun grab() {
+                  if (busy) return
+                  ensureSize()
+                  val img = ir?.acquireLatestImage() ?: return
+                  val pl = img.planes[0]
+                  val rs = pl.rowStride
+                  val ps = pl.pixelStride
+                  val bw = rs / ps
+                  val full = Bitmap.createBitmap(bw, img.height, Bitmap.Config.ARGB_8888)
+                  full.copyPixelsFromBuffer(pl.buffer)
+                  img.close()
+                  val y0 = (hh * top / 100f).toInt().coerceIn(0, hh - 4)
+                  val hs = (hh * hgt / 100f).toInt().coerceIn(4, hh - y0)
+                  val cw = Math.min(w, full.width)
+                  val crop = Bitmap.createBitmap(full, 0, y0, cw, hs)
+                  full.recycle()
+                  busy = true
+                  rec!!.process(InputImage.fromBitmap(crop, 0))
+                      .addOnSuccessListener { r ->
+                          crop.recycle()
+                          onText(r.text.replace("\n", " ").trim())
+                      }
+                      .addOnFailureListener {
+                          crop.recycle()
+                          busy = false
+                      }
+              }
+
+              private fun onText(t: String) {
+                  if (t.length < 2) {
+                      empty++
+                      if (empty >= 3) {
+                          show("")
+                          last = ""
+                      }
+                      busy = false
+                      return
+                  }
+                  empty = 0
+                  if (t == last) {
+                      busy = false
+                      return
+                  }
+                  last = t
+                  val fixed = when (script) {
+                      1 -> "zh"
+                      2 -> "ja"
+                      3 -> "ko"
+                      else -> ""
+                  }
+                  if (fixed.isNotEmpty()) {
+                      translateWithGemini(t, fixed)
+                  } else {
+                      LanguageIdentification.getClient().identifyLanguage(t)
+                          .addOnSuccessListener { c -> translateWithGemini(t, if (c == "und") "en" else c) }
+                          .addOnFailureListener { translateWithGemini(t, "en") }
+                  }
+              }
+
+              private fun translateWithGemini(text: String, sourceCode: String) {
+                  if (geminiKey.isEmpty()) {
+                      show("(Chưa có Gemini API Key, hãy nhập trong Cài đặt)")
+                      busy = false
+                      return
+                  }
+                  if (sourceCode == tgt) {
+                      show(text)
+                      busy = false
+                      return
+                  }
+                  val targetName = MainActivity.NAMES[MainActivity.CODES.indexOf(tgt).coerceAtLeast(0)]
+                  val prompt = "Translate the following subtitle text from ${langName(sourceCode)} to $targetName. " +
+                          "Only output the translation, no explanation, no quotes, no extra text.\n\n$text"
+
+                  Thread {
+                      try {
+                          val url = URL("$geminiUrl?key=$geminiKey")
+                          val conn = url.openConnection() as HttpURLConnection
+                          conn.requestMethod = "POST"
+                          conn.setRequestProperty("Content-Type", "application/json")
+                          conn.doOutput = true
+                          conn.connectTimeout = 15000
+                          conn.readTimeout = 30000
+
+                          val body = JSONObject().apply {
+                              put("contents", JSONArray().apply {
+                                  put(JSONObject().apply {
+                                      put("parts", JSONArray().apply {
+                                          put(JSONObject().apply { put("text", prompt) })
+                                      })
+                                  })
+                              })
+                          }.toString()
+
+                          OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(body) }
+
+                          val code = conn.responseCode
+                          val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                          val resp = BufferedReader(InputStreamReader(stream, "UTF-8")).use { it.readText() }
+                          conn.disconnect()
+
+                          if (code !in 200..299) {
+                              h.post {
+                                  show("(Gemini lỗi $code)")
+                                  busy = false
+                              }
+                              return@Thread
+                          }
+
+                          val json = JSONObject(resp)
+                          val translated = json
+                              .getJSONArray("candidates")
+                              .getJSONObject(0)
+                              .getJSONObject("content")
+                              .getJSONArray("parts")
+                              .getJSONObject(0)
+                              .getString("text")
+                              .trim()
+
+                          h.post {
+                              if (bilingual) show("$text\n$translated") else show(translated)
+                              busy = false
+                          }
+                      } catch (e: Exception) {
+                          h.post {
+                              show("(Lỗi dịch: ${e.message?.take(30) ?: "network"})")
+                              busy = false
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun langName(code: String): String {
+                  return when (code) {
+                      "vi" -> "Vietnamese"
+                      "en" -> "English"
+                      "zh" -> "Chinese"
+                      "ja" -> "Japanese"
+                      "ko" -> "Korean"
+                      "th" -> "Thai"
+                      "id" -> "Indonesian"
+                      "fr" -> "French"
+                      "de" -> "German"
+                      "es" -> "Spanish"
+                      "ru" -> "Russian"
+                      "pt" -> "Portuguese"
+                      "it" -> "Italian"
+                      "ar" -> "Arabic"
+                      "hi" -> "Hindi"
+                      "tr" -> "Turkish"
+                      else -> "English"
+                  }
+              }
+
+              private fun show(s: String) {
+                  val t = ov ?: return
+                  if (!floatingOn) {
+                      t.visibility = View.GONE
+                      return
+                  }
+                  if (s.isEmpty()) {
+                      t.visibility = View.GONE
+                  } else {
+                      t.text = s
+                      t.visibility = View.VISIBLE
+                  }
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  h.removeCallbacksAndMessages(null)
+                  try {
+                      ov?.let { wm.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  removeFloatBtn()
+                  vd?.release()
+                  ir?.close()
+                  mp?.stop()
+                  rec?.close()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: |
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon
+          else
+            gradle assembleDebug --no-daemon
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dich-phu-de-apk
+          path: build/outputs/apk/debug/*.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Dich Phu De v${{ github.run_number }}
+          files: build/outputs/apk/debug/*.apk
